@@ -6,7 +6,6 @@ const cors = require('cors');
 const app = express();
 app.use(cors());
 
-// Renderの稼働確認・スリープ復帰用エンドポイント
 app.get('/', (req, res) => {
   res.send('CYBER SURVIVOR Socket.io Server is running.');
 });
@@ -19,8 +18,6 @@ const io = new Server(server, {
   }
 });
 
-// 部屋データをメモリ上で管理
-// rooms[roomCode] = { state, mode, lobby, players, teams, map, nodes, drops, matchStartTime }
 const rooms = {};
 
 function getOrCreateRoom(roomCode) {
@@ -41,7 +38,6 @@ function getOrCreateRoom(roomCode) {
 }
 
 io.on('connection', (socket) => {
-  // このソケットが現在参加している部屋とプレイヤーIDを保持
   socket.currentRoom = null;
   socket.playerId = null;
 
@@ -51,13 +47,11 @@ io.on('connection', (socket) => {
     const playerCount = Object.keys(room.players).length;
     const lobbyCount = Object.keys(room.lobby).length;
 
-    // すでに試合中で生存者がいる場合は観戦確認を促す
     if (room.state === 'playing' && playerCount > 0) {
       socket.emit('joinLobbyResult', { status: 'playing' });
       return;
     }
 
-    // 前回のゴミデータが残っていればリセット
     const isFreshRoom = (playerCount === 0 && lobbyCount === 0) || room.state !== 'waiting';
     if (isFreshRoom) {
       room.state = 'waiting';
@@ -97,7 +91,7 @@ io.on('connection', (socket) => {
     io.to(roomCode).emit('lobbyUpdate', room.lobby);
   });
 
-  // --- 3. モード切替 (solo_vs <-> team_vs) ---
+  // --- 3. モード切替 ---
   socket.on('toggleGameMode', ({ roomCode }) => {
     const room = rooms[roomCode];
     if (!room || room.state !== 'waiting') return;
@@ -132,7 +126,6 @@ io.on('connection', (socket) => {
     room.teams = {};
     room.matchStartTime = Date.now();
 
-    // チーム戦の場合はチーム振り分けを実行
     if (room.mode === 'team_vs') {
       const pIds = Object.keys(room.lobby);
       let redCount = 0;
@@ -141,26 +134,15 @@ io.on('connection', (socket) => {
 
       pIds.forEach(id => {
         const pref = room.lobby[id].team || 'AUTO';
-        if (pref === 'RED') {
-          room.teams[id] = 'RED';
-          redCount++;
-        } else if (pref === 'BLUE') {
-          room.teams[id] = 'BLUE';
-          blueCount++;
-        } else {
-          autoPlayers.push(id);
-        }
+        if (pref === 'RED') { room.teams[id] = 'RED'; redCount++; }
+        else if (pref === 'BLUE') { room.teams[id] = 'BLUE'; blueCount++; }
+        else autoPlayers.push(id);
       });
 
       autoPlayers.sort(() => Math.random() - 0.5);
       autoPlayers.forEach(id => {
-        if (redCount <= blueCount) {
-          room.teams[id] = 'RED';
-          redCount++;
-        } else {
-          room.teams[id] = 'BLUE';
-          blueCount++;
-        }
+        if (redCount <= blueCount) { room.teams[id] = 'RED'; redCount++; }
+        else { room.teams[id] = 'BLUE'; blueCount++; }
       });
     }
 
@@ -171,7 +153,6 @@ io.on('connection', (socket) => {
       matchStartTime: room.matchStartTime
     };
 
-    // ロビーは空にして全員をゲームへ移行
     room.lobby = {};
     io.to(roomCode).emit('matchStarted', startPayload);
   });
@@ -185,7 +166,6 @@ io.on('connection', (socket) => {
     socket.playerId = playerId;
 
     room.players[playerId] = { ...data, socketId: socket.id };
-    // 新規入室者に現在の全プレイヤー情報を返し、他者にも通知
     socket.emit('allPlayersInit', room.players);
     socket.to(roomCode).emit('playerUpdated', { id: playerId, data: room.players[playerId] });
   });
@@ -212,20 +192,34 @@ io.on('connection', (socket) => {
     });
   });
 
-  // --- 8. プレイヤー座標・行動同期 ---
+  // --- 8. プレイヤー座標・行動同期 (マージ＋volatileで超低遅延化) ---
   socket.on('playerUpdate', ({ roomCode, playerId, data }) => {
     const room = rooms[roomCode];
     if (!room || !room.players[playerId]) return;
-    room.players[playerId] = { ...data, socketId: socket.id };
-    socket.to(roomCode).emit('playerUpdated', { id: playerId, data: room.players[playerId] });
+    Object.assign(room.players[playerId], data);
+    room.players[playerId].socketId = socket.id;
+    socket.volatile.to(roomCode).emit('playerUpdated', { id: playerId, data });
   });
 
-  // --- 9. 死亡・ゲーム離脱 ---
+  // --- 9. 弾発射・グレネード・クリティカルのリレー ---
+  socket.on('playerShoot', ({ roomCode, bullets }) => {
+    socket.to(roomCode).emit('otherPlayerShoot', { bullets });
+  });
+
+  socket.on('playerThrowGrenade', (payload) => {
+    socket.to(payload.roomCode).emit('otherThrowGrenade', payload);
+  });
+
+  socket.on('playerCrit', ({ roomCode, x, y }) => {
+    socket.to(roomCode).emit('otherPlayerCrit', { x, y });
+  });
+
+  // --- 10. 死亡・ゲーム離脱 ---
   socket.on('leaveGame', ({ roomCode, playerId }) => {
     handlePlayerLeaveGame(socket, roomCode, playerId);
   });
 
-  // --- 10. ダメージ送信 ---
+  // --- 11. ダメージ送信 ---
   socket.on('dealDamage', ({ roomCode, targetId, dmg }) => {
     const room = rooms[roomCode];
     if (!room || !room.players[targetId]) return;
@@ -235,7 +229,7 @@ io.on('connection', (socket) => {
     }
   });
 
-  // --- 11. 共有ノード生成＆ダメージ ---
+  // --- 12. 共有ノード生成＆ダメージ ---
   socket.on('spawnNode', ({ roomCode, nid, node }) => {
     const room = rooms[roomCode];
     if (!room) return;
@@ -251,13 +245,12 @@ io.on('connection', (socket) => {
     if (node.hp <= 0) {
       const destroyedPos = { x: node.x, y: node.y };
       delete room.nodes[nid];
-      // 破壊した本人だけにスコア・経験値・ドロップ抽選の権利を返す
       socket.emit('nodeDestroyed', destroyedPos);
     }
     io.to(roomCode).emit('nodesUpdate', room.nodes);
   });
 
-  // --- 12. 共有ドロップ生成＆取得 ---
+  // --- 13. 共有ドロップ生成＆取得 ---
   socket.on('spawnDrop', ({ roomCode, did, drop }) => {
     const room = rooms[roomCode];
     if (!room) return;
@@ -269,12 +262,12 @@ io.on('connection', (socket) => {
     const room = rooms[roomCode];
     if (!room || !room.drops[did]) return;
     const drop = room.drops[did];
-    delete room.drops[did]; // サーバー側で即座に消すことで二重取得を防止
+    delete room.drops[did];
     socket.emit('dropPickedUp', drop);
     io.to(roomCode).emit('dropsUpdate', room.drops);
   });
 
-  // --- 13. 管理者機能 (部屋一覧取得・強制リセット) ---
+  // --- 14. 管理者機能 ---
   socket.on('adminGetRooms', () => {
     const summary = {};
     for (const code in rooms) {
@@ -286,12 +279,7 @@ io.on('connection', (socket) => {
         if (r.players[pid].hp > 0) alive++;
       }
       if (pCount > 0 || lCount > 0) {
-        summary[code] = {
-          state: r.state,
-          aliveCount: alive,
-          totalPlayers: pCount,
-          lobbyCount: lCount
-        };
+        summary[code] = { state: r.state, aliveCount: alive, totalPlayers: pCount, lobbyCount: lCount };
       }
     }
     socket.emit('adminRoomsList', summary);
@@ -307,7 +295,7 @@ io.on('connection', (socket) => {
     }
   });
 
-  // --- 14. 切断時のクリーンアップ ---
+  // --- 15. 切断時のクリーンアップ ---
   socket.on('disconnect', () => {
     const roomCode = socket.currentRoom;
     const playerId = socket.playerId;
@@ -321,7 +309,6 @@ io.on('connection', (socket) => {
     if (playerId && room.players[playerId]) {
       handlePlayerLeaveGame(socket, roomCode, playerId);
     }
-    // 部屋の接続者が完全に0人になったら削除
     const roomSockets = io.sockets.adapter.rooms.get(roomCode);
     if (!roomSockets || roomSockets.size === 0) {
       delete rooms[roomCode];
