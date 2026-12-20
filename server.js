@@ -70,7 +70,8 @@ io.on('connection', (socket) => {
     room.lobby[playerId] = {
       name: name || 'ANONYMOUS',
       team: team || 'AUTO',
-      socketId: socket.id
+      socketId: socket.id,
+      lastActive: Date.now() // ★追加
     };
 
     socket.emit('joinLobbyResult', {
@@ -166,6 +167,7 @@ io.on('connection', (socket) => {
     socket.playerId = playerId;
 
     room.players[playerId] = { ...data, socketId: socket.id };
+    room.players[playerId] = { ...data, socketId: socket.id, lastActive: Date.now() };
     socket.emit('allPlayersInit', room.players);
     socket.to(roomCode).emit('playerUpdated', { id: playerId, data: room.players[playerId] });
   });
@@ -198,6 +200,7 @@ io.on('connection', (socket) => {
     if (!room || !room.players[playerId]) return;
     Object.assign(room.players[playerId], data);
     room.players[playerId].socketId = socket.id;
+    room.players[playerId].lastActive = Date.now(); // ★追加
     socket.volatile.to(roomCode).emit('playerUpdated', { id: playerId, data });
   });
 
